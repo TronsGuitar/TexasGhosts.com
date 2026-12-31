@@ -21,9 +21,10 @@ jobs:
         run: |
           test -s index.html
           python -m json.tool data/community_ghosts.json >/dev/null
-          python -m json.tool data/thc_markers.json >/dev/null
+          python scripts/check_history.py
+          node --check app.js
           mkdir dist
-          cp -r index.html data dist/
+          cp -r index.html style.css app.js data dist/
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:

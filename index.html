@@ -5,57 +5,36 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>TexasGhosts.com — Texas Ghost &amp; Historical Map</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous">
-  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css" integrity="sha384-pmjIAcz2bAn0xukfxADbZIb3t8oRT9Sv0rvO+BR5Csr6Dhqq+nZs59P0pPKQJkEV" crossorigin="anonymous">
-  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css" integrity="sha384-wgw+aLYNQ7dlhK47ZPK7FRACiq7ROZwgFNg0m04avm4CaXS+Z9Y7nMu8yNjBKYC+" crossorigin="anonymous">
-  <style>
-    html, body { height: 100%; margin: 0; background: #111; color: #eee; font-family: sans-serif; }
-    #map { height: 100%; }
-    #drop { position: absolute; z-index: 1000; top: 10px; right: 10px; padding: 8px 12px;
-            background: #6b21a8; color: #fff; border-radius: 4px; text-decoration: none; }
-  </style>
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <a id="drop" href="#" target="_blank" rel="noopener">➕ Drop Experience Pin</a>
-  <div id="map"></div>
+<header>
+  <svg width="38" height="42" viewBox="0 0 40 44" aria-hidden="true"><path d="M4 40V19a16 16 0 0 1 32 0v21l-8-6-8 6-8-6z" fill="#ffd088"/><path fill="#151f28" d="m20 8 3 8 9 1-7 5 2 9-7-5-7 5 2-9-7-5 9-1z"/></svg>
+  <h1>Texas Ghosts</h1>
+  <button id="about">About &amp; sources</button>
+  <a href="https://github.com/TronsGuitar/TexasGhosts.com/issues/new?body=Public%20places%20only.%20Do%20not%20include%20personal%20information.%0ALat%3A%20%0ALng%3A%20%0AStory%3A%20" target="_blank" rel="noopener">+ Share a story</a>
+</header>
+<main>
+  <aside>
+    <div id="tools">
+      <input type="search" id="q" aria-label="Search by place or county" placeholder="Search by place or county">
+      <div id="filters"></div>
+      <div class="row">
+        <button id="near" disabled>◎ &nbsp; Explore History Near Me</button>
+        <select id="radius" aria-label="Search radius"><option value="5">5 mi</option><option value="10" selected>10 mi</option><option value="25">25 mi</option><option value="50">50 mi</option></select>
+      </div>
+      <div class="row"><button id="center" disabled>Search from map center</button><button id="reset">Reset</button></div>
+      <div id="notice" role="status">Loading Texas history…</div>
+    </div>
+    <section><h2 id="count" aria-live="polite">Places</h2><div id="results"></div></section>
+  </aside>
+  <div id="map" aria-label="Texas history map"></div>
+</main>
+<dialog>
+  <button id="close">Close</button><h2>About Texas Ghosts</h2>
+  <p>Explore records from the <a href="https://gis.thc.texas.gov/arcgis/rest/services/Historical/FeatureServer">Texas Historical Commission</a>. Markers and cemetery boundaries come from statewide layers. Cemetery pins indicate approximate centers, never entrances.</p>
+  <p>Historic houses include National Register listings and markers selected by name. Some places appear in multiple records. House pins and distances are approximate. Respect private property and posted hours. A listing does not imply public access or paranormal activity.</p>
+  <p>Near Me uses your location once per request in this tab. Coordinates stay in memory until reset or reload. OpenStreetMap supplies tiles for the visible map area. Stories submitted through GitHub issues are public.</p>
+</dialog>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
-  <script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js" integrity="sha384-eXVCORTRlv4FUUgS/xmOyr66XBVraen8ATNLMESp92FKXLAMiKkerixTiBvXriZr" crossorigin="anonymous"></script>
-  <script>
-    const REPO = "TronsGuitar/TexasGhosts.com";
-    const map = L.map("map").setView([31.0, -99.5], 6);
-    L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
-      attribution: "&copy; OpenStreetMap contributors &copy; CARTO", maxZoom: 19
-    }).addTo(map);
-
-    const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-    const layers = {};
-    function addLayer(name, items, icon) {
-      const cluster = L.markerClusterGroup();
-      items.forEach(i => L.marker([i.lat, i.lng ?? i.lon], { title: i.title })
-        .bindPopup(`<b>${icon} ${esc(i.title)}</b><br>${esc(i.text || i.story || "")}`)
-        .addTo(cluster));
-      layers[name] = cluster.addTo(map);
-    }
-    const load = f => fetch(f).then(r => r.ok ? r.json() : []).catch(() => []);
-
-    const cemeteries = [{ title: "Riley Pioneer Cemetery (Carrollton)", lat: 32.9756, lng: -96.8900, text: "1880s pioneer family burial plot." }];
-    const ghostTowns = [{ title: "Terlingua Ghost Town", lat: 29.3208, lng: -103.6150, text: "Former mercury mining camp." }];
-    const folklore = [{ title: "Donkey Lady Bridge (San Antonio)", lat: 29.2970, lng: -98.4400, text: "Texas urban legend." }];
-
-    Promise.all([load("data/thc_markers.json"), load("data/community_ghosts.json")]).then(([thc, community]) => {
-      addLayer("📜 THC Markers", thc, "📜");
-      addLayer("🪦 Cemeteries", cemeteries, "🪦");
-      addLayer("🏚️ Ghost Towns", ghostTowns, "🏚️");
-      addLayer("🔮 Folklore", folklore, "🔮");
-      addLayer("🗣️ Community Pins", community, "🗣️");
-      L.control.layers(null, layers).addTo(map);
-    });
-
-    document.getElementById("drop").addEventListener("click", e => {
-      e.preventDefault();
-      const c = map.getCenter();
-      const body = `Title: \nLat: ${c.lat.toFixed(5)}\nLng: ${c.lng.toFixed(5)}\nStory: `;
-      window.open(`https://github.com/${REPO}/issues/new?title=${encodeURIComponent("New ghost pin")}&body=${encodeURIComponent(body)}`, "_blank", "noopener");
-    });
-  </script>
-</body>
-</html>
+  <script src="app.js"></script></body></html>

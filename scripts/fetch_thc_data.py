@@ -1,223 +1,111 @@
-import urllib.request
-import urllib.parse
-import json
-import os
-import ssl
+"""Rebuild the static index from Texas Historical Commission public GIS layers."""
+import json, re, subprocess, tempfile, os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlencode
 
-# Official Texas Historical Commission (THC) ArcGIS REST Endpoints:
-# Layer 2 = Historical Markers | Layer 5 = Historic Cemeteries
-THC_MARKERS_URL = "https://gis.thc.texas.gov/arcgis/rest/services/Historical/FeatureServer/2/query"
-THC_CEMETERIES_URL = "https://gis.thc.texas.gov/arcgis/rest/services/Historical/FeatureServer/5/query"
+BASE = "https://gis.thc.texas.gov/arcgis/rest/services/Historical/FeatureServer"
+FIELDS = {2:"NAME,AtlasNum,LATITUDE,LONGITUDE",3:"RESNAME,AtlasNum,ADDRESS,COUNTY,LAT,LON",5:"CEMNAME,AtlasNum,County",7:"CNTY_NM,FIPS"}
 
-# Fallback seed data in case Texas.gov WAF blocks GitHub Actions Azure runner IPs
-FALLBACK_MARKERS = [
-    {
-        "id": "thc-fallback-hardin",
-        "category": "marker",
-        "badge": "📜 THC 'Died In' Marker",
-        "color": "#f59e0b",
-        "icon": "📜",
-        "title": "John Wesley Hardin Death Site (Acme Saloon)",
-        "location": "El Paso, El Paso County",
-        "year": "1895",
-        "lat": 31.7587,
-        "lon": -106.4869,
-        "story": "Notorious Texas outlaw and gunfighter John Wesley Hardin died in the Acme Saloon on August 19, 1895 after being shot by Constable John Selman."
-    },
-    {
-        "id": "thc-fallback-sambass",
-        "category": "marker",
-        "badge": "📜 THC 'Died In' Marker",
-        "color": "#f59e0b",
-        "icon": "📜",
-        "title": "Sam Bass Shootout & Death Site",
-        "location": "Round Rock, Williamson County",
-        "year": "1878",
-        "lat": 30.5083,
-        "lon": -97.6789,
-        "story": "Outlaw Sam Bass was mortally wounded by Texas Rangers during an attempted bank robbery here on July 19, 1878, and died in custody two days later."
-    },
-    {
-        "id": "thc-fallback-killough",
-        "category": "marker",
-        "badge": "📜 THC 'Died In' Marker",
-        "color": "#f59e0b",
-        "icon": "📜",
-        "title": "Killough Massacre Monument",
-        "location": "Jacksonville, Cherokee County",
-        "year": "1838",
-        "lat": 32.0435,
-        "lon": -95.2952,
-        "story": "Marks the remote East Texas homestead where eighteen members of the Isaac Killough family died in an October 5, 1838 raid."
-    },
-    {
-        "id": "thc-fallback-ftparker",
-        "category": "marker",
-        "badge": "📜 THC 'Died In' Marker",
-        "color": "#f59e0b",
-        "icon": "📜",
-        "title": "Fort Parker Massacre Site",
-        "location": "Groesbeck, Limestone County",
-        "year": "1836",
-        "lat": 31.5958,
-        "lon": -96.5333,
-        "story": "Site where Elder John Parker and four other settlers died in the May 19, 1836 raid during which young Cynthia Ann Parker was captured."
-    },
-    {
-        "id": "thc-fallback-warren",
-        "category": "marker",
-        "badge": "📜 THC 'Died In' Marker",
-        "color": "#f59e0b",
-        "icon": "📜",
-        "title": "Warren Wagon Train Raid Marker",
-        "location": "Graham Vicinity, Young County",
-        "year": "1871",
-        "lat": 33.1950,
-        "lon": -98.4310,
-        "story": "Marks the Salt Creek prairie site where seven teamsters died in the May 18, 1871 attack led by Satanta."
-    }
-]
+def query(layer, **params):
+    url = f"{BASE}/{layer}/query?" + urlencode(dict(where="1=1",f="json",**params))
+    raw = subprocess.check_output(["curl","-fsSL","--retry","3","--max-time","100",url])
+    result = json.loads(raw)
+    if 'error' in result:
+        raise ValueError(result['error'])
+    return result
 
+def download(layer):
+    count = query(layer,returnCountOnly="true")["count"]
+    def page(offset):
+        path = cache / f"{layer}_{offset}"
+        if not path.exists():
+            data = query(layer,outFields="OBJECTID,"+FIELDS[layer],orderByFields="OBJECTID",
+                         resultOffset=offset,resultRecordCount=1000,outSR=4326,
+                         returnGeometry=str(layer in (2,3,5,7)).lower(),geometryPrecision=5,
+                         maxAllowableOffset=0.001 if layer==7 else 0.0001)
+            path.write_text(json.dumps(data['features']))
+        return json.loads(path.read_text())
+    with ThreadPoolExecutor(4) as pool:
+        records = sum(pool.map(page,range(0,count,1000)),[])
+    assert len({r['attributes']['OBJECTID'] for r in records}) == len(records) == count
+    print(layer,count,flush=True)
+    return records
 
-def arcgis_query(url, where_clause, max_records=250):
-    params = urllib.parse.urlencode({
-        "where": where_clause,
-        "outFields": "*",
-        "returnGeometry": "true",
-        "outSR": "4326",
-        "f": "json",
-        "resultRecordCount": max_records
-    })
-    req = urllib.request.Request(
-        f"{url}?{params}",
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-            "Accept": "application/json, text/plain, */*"
-        }
-    )
-    ctx = ssl.create_default_context()
-    try:
-        with urllib.request.urlopen(req, timeout=25, context=ctx) as resp:
-            raw = resp.read().decode("utf-8", errors="replace").strip()
-            if not raw.startswith("{"):
-                print(f"Warning: Non-JSON response from {url} (first 120 chars): {raw[:120]}")
-                return []
-            payload = json.loads(raw)
-            if "error" in payload:
-                print(f"ArcGIS API error on where='{where_clause}': {payload['error']}")
-                return []
-            return payload.get("features", [])
-    except Exception as exc:
-        print(f"Network/parse warning querying {url}: {exc}")
-        return []
+tmp = tempfile.TemporaryDirectory()
+cache = Path(os.getenv('THC_CACHE',tmp.name))
+layers = {i:download(i) for i in FIELDS}
 
+house = re.compile(r"\b(house|home|residence|mansion|homestead|villa|cottage)\b", re.I)
+exclude = re.compile(r"\b(court|school|jail|meeting|pump|power|engine|opera|light|ware|fire|bath|boarding|customs?|funeral|nursing|poor|hotel|church|cemetery|district|post office|children'?s|orphans?|club|ice|guest|halfway|state|spring|packing|gin|smoke)\s*[- ]?(house|home)\b|\b(church|cemetery|district|school|hospital|lodge|commercial|bank|store|theater|factory|chapel|building|company|college|orphanage|inn|banking house|house of representatives|home for|home industry|home demonstration)\b",re.I)
+counties = {f['attributes']['FIPS']%1000:f['attributes']['CNTY_NM'] for f in layers[7]}
 
-def pick_attr(attrs, *candidates, default=""):
-    lower_map = {k.lower(): v for k, v in attrs.items() if v is not None}
-    for c in candidates:
-        if c.lower() in lower_map:
-            return str(lower_map[c.lower()]).strip()
-    return default
+# Some Atlas identifiers omit the county code. Resolve those points against
+# the agency's county boundaries before rounding residential coordinates.
+polygons = []
+for item in layers[7]:
+    rings = item['geometry']['rings']
+    xs,ys = zip(*(point[:2] for ring in rings for point in ring))
+    polygons.append((min(xs),max(xs),min(ys),max(ys),rings,item['attributes']['CNTY_NM']))
 
-
-def main():
-    pins_by_id = {}
-
-    # 1. Query Layer 2 (Historical Markers)
-    # Try text search clauses first; if the text column name differs, pull a general batch and filter in Python
-    clauses = [
-        "1=1"
-    ]
-    keywords = ("died in", "killed", "massacre", "murdered", "shot", "grave", "cemetery", "ghost", "epidemic", "cholera")
-
-    for clause in clauses:
-        features = arcgis_query(THC_MARKERS_URL, clause, max_records=1000)
-        print(f"Fetched {len(features)} raw marker features from Layer 2...")
-        for feat in features:
-            attrs = feat.get("attributes") or {}
-            geom = feat.get("geometry") or {}
-            lat, lon = geom.get("y"), geom.get("x")
-            if lat is None or lon is None:
-                continue
-
-            title = pick_attr(attrs, "NAME", "MarkerTitle", "TITLE", "INDEX_NAME", default="Texas Historical Marker")
-            text = pick_attr(attrs, "MARKER_TEXT", "MarkerText", "TEXT", "DESCRIPTION", "COMMENTS", default="")
-            combined_blob = f"{title} {text}".lower()
-
-            # If marker text is available, filter for tragic/death/ghost keywords; otherwise keep notable markers
-            if text and not any(k in combined_blob for k in keywords):
-                continue
-
-            obj_id = pick_attr(attrs, "ATLAS_NUM", "AtlasNumber", "MARKER_NUM", "OBJECTID", default=f"{lat:.4f}")
-            city = pick_attr(attrs, "CITY", "City", "TOWN", default="")
-            county = pick_attr(attrs, "COUNTY", "County", default="Texas")
-            year = pick_attr(attrs, "YEAR_ERECTED", "YearMarkerErected", "MARKER_YEAR", "YR_ERECTED", default="Historic")
-
-            pin_id = f"thc-marker-{obj_id}"
-            story_body = text if text else f"Official Texas Historical Commission Marker: {title} ({city}, {county} County)."
-
-            pins_by_id[pin_id] = {
-                "id": pin_id,
-                "category": "marker",
-                "badge": "📜 THC Historical Marker",
-                "color": "#f59e0b",
-                "icon": "📜",
-                "title": title,
-                "location": f"{city}, {county} County".strip(", "),
-                "year": year,
-                "lat": round(float(lat), 5),
-                "lon": round(float(lon), 5),
-                "story": story_body[:650] + ("..." if len(story_body) > 650 else "")
-            }
-
-    # 2. Query Layer 5 (Historic Texas Cemeteries)
-    cem_features = arcgis_query(THC_CEMETERIES_URL, "1=1", max_records=300)
-    print(f"Fetched {len(cem_features)} raw cemetery features from Layer 5...")
-    for feat in cem_features:
-        attrs = feat.get("attributes") or {}
-        geom = feat.get("geometry") or {}
-        lat, lon = geom.get("y"), geom.get("x")
-        # Handle polygon rings if Layer 5 returns polygon centroids
-        if (lat is None or lon is None) and "rings" in geom and geom["rings"]:
-            ring = geom["rings"][0]
-            if ring:
-                lon = sum(pt[0] for pt in ring) / len(ring)
-                lat = sum(pt[1] for pt in ring) / len(ring)
-        if lat is None or lon is None:
+def locate(x,y):
+    for west,east,south,north,rings,county in polygons:
+        if not (west<=x<=east and south<=y<=north):
             continue
+        inside = False
+        for ring in rings:
+            for (x1,y1),(x2,y2) in zip(ring,ring[1:]):
+                if (y1>y)!=(y2>y) and x < x1+(y-y1)*(x2-x1)/(y2-y1):
+                    inside = not inside
+        if inside:
+            return county
+    return ''
 
-        cem_name = pick_attr(attrs, "CEMNAME", "NAME", "CemeteryName", default="Historic Pioneer Cemetery")
-        county = pick_attr(attrs, "COUNTY", "County", default="Texas")
-        obj_id = pick_attr(attrs, "ATLAS_NUM", "OBJECTID", default=f"{lat:.4f}")
-        pin_id = f"thc-cem-{obj_id}"
+rows = []
+for layer in [2,3,5]:
+    for feature in layers[layer]:
+        a = feature['attributes']
+        g = feature.get('geometry') or {}
+        atlas = int(a['AtlasNum'] or 0)
+        code = atlas//1000000%1000
+        name = ' '.join((a.get('NAME') or a.get('RESNAME') or a.get('CEMNAME') or '').split())
+        residential = bool(house.search(name) and not exclude.search(name))
+        if layer == 3:
+            if not residential or re.search('restrict|withheld|confidential',a['ADDRESS'] or '',re.I):
+                continue
+            x,y = (g.get('points') or [[a['LON'],a['LAT']]])[0][:2]
+            county = a['COUNTY']
+            kind = 1
+        elif layer == 2:
+            x,y = g.get('x',a['LONGITUDE']),g.get('y',a['LATITUDE'])
+            county = counties.get(code,'') if str(atlas).startswith('5') else ''
+            kind = 3 if residential else 0
+        else:
+            points = [p for ring in g.get('rings',[]) for p in ring]
+            if not points:
+                continue
+            x,y = [(min(v)+max(v))/2 for v in zip(*points)]
+            county = a['County'] or counties.get(code,'')
+            kind = 2
+        if not x or not y or not (-107<x<-93 and 25<y<37):
+            continue
+        if layer == 2 or county not in counties.values():
+            county = locate(x,y) or county
+        digits = 2 if residential else 5
+        rows.append([kind,atlas,name or ('Unnamed cemetery' if kind==2 else 'Unnamed marker'),round(y,digits),round(x,digits),county or ''])
 
-        pins_by_id[pin_id] = {
-            "id": pin_id,
-            "category": "cemetery",
-            "badge": "🪦 Historic Texas Cemetery",
-            "color": "#94a3b8",
-            "icon": "🪦",
-            "title": cem_name,
-            "location": f"{county} County",
-            "year": "Pioneer Era",
-            "lat": round(float(lat), 5),
-            "lon": round(float(lon), 5),
-            "story": f"Recorded in the Texas Historical Commission Atlas as a historic burial ground ({cem_name}) in {county} County."
-        }
-
-    # 3. Always include fallback markers so the output JSON is never empty
-    for fb in FALLBACK_MARKERS:
-        pins_by_id.setdefault(fb["id"], fb)
-
-    os.makedirs("data", exist_ok=True)
-    out_path = "data/thc_markers.json"
-    final_list = list(pins_by_id.values())
-
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(final_list, f, indent=2)
-
-    print(f"Successfully wrote {len(final_list)} sites to {out_path}!")
-
-
-if __name__ == "__main__":
-    main()
+root = Path('data')
+folder = root/'history'
+folder.mkdir(exist_ok=True)
+counts = [sum(r[0]==k for r in rows) for k in range(4)]
+print('Mapped',counts)
+assert counts[0]+counts[3]>15000 and counts[1]>300 and counts[2]>13000
+files = []
+for start in range(0,len(rows),2200):
+    path = folder/f'{start//2200:02}.json'
+    files.append(path.name)
+    path.write_text('[\n'+',\n'.join(json.dumps(row,separators=(',',':')) for row in rows[start:start+2200])+'\n]\n')
+for path in folder.glob('*.json'):
+    if path.name not in files:
+        path.unlink()
+(root/'thc_markers.json').write_text(json.dumps(dict(files=files,counts=counts,source=BASE),indent=2)+'\n')
